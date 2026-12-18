@@ -1,0 +1,71 @@
+name: Build Android APK
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Locate project
+        run: |
+          mkdir -p app
+          if [ -f Cargo.toml ]; then
+            rsync -a --exclude=app --exclude=.git ./ app/
+          else
+            Z=$(ls *.zip 2>/dev/null | head -n1)
+            [ -n "$Z" ] || { echo "No Cargo.toml and no .zip in the repo's top folder"; ls -la; exit 1; }
+            unzip -q "$Z" -d unz
+            D=$(dirname "$(find unz -name Cargo.toml -not -path '*/target/*' | head -n1)")
+            rsync -a "$D"/ app/
+          fi
+          ls app
+
+      - name: Install Rust + Android target
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add aarch64-linux-android
+
+      - name: Android SDK pieces
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Install cargo-apk
+        run: cargo install --git https://github.com/parasyte/cargo-apk.git --rev 282639508eeed7d73f2e1eaeea042da2716436d5 cargo-apk
+
+      - name: Create signing key (throwaway, for sideloading)
+        working-directory: app
+        run: |
+          keytool -genkeypair -keystore release.keystore -storepass android -keypass android \
+            -alias blenderlite -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Blender Lite"
+
+      - name: Build release APK
+        working-directory: app
+        env:
+          CARGO_APK_RELEASE_KEYSTORE: ${{ github.workspace }}/app/release.keystore
+          CARGO_APK_RELEASE_KEYSTORE_PASSWORD: android
+        run: cargo apk build --release --lib
+
+      - name: Show APK
+        run: ls -lh app/target/release/apk/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: blender-lite-apk
+          path: app/target/release/apk/*.apk
+
+      - name: Publish Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "v0.1.${{ github.run_number }}" app/target/release/apk/*.apk \
+            --title "Blender Lite build ${{ github.run_number }}" \
+            --notes "Debug-signed sideload APK. Enable 'install unknown apps' to install."
